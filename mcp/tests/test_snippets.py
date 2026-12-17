@@ -199,7 +199,7 @@ async def test_the_cli_answers_until_the_analysis_is_done(tmp_path):
     fake = FakeApi(_analysis([request()]))
     api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
     summary = AnswerSummary()
-    status = await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, wait_seconds=5, poll=0.01)
+    status = await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, max_seconds=5, poll=0.01)
     assert status == "delivered" and summary.accepted == ["r1"]
 
 
@@ -277,3 +277,91 @@ def test_a_checkout_over_the_index_cap_answers_nothing(tmp_path, monkeypatch):
         (root / f"extra{n}.c").write_text(SRC)
     monkeypatch.setattr(snippets_mod, "MAX_INDEX_FILES", 2)
     assert excerpt_for(SourceTree(root), request())[1] == "checkout_too_large"
+
+
+# --- review round 2 (dumptriage-tools#92) ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("root", ["home/alice", "mnt/c", "home"])
+def test_someone_elses_home_or_a_mounted_drive_is_not_a_checkout(tmp_path, monkeypatch, root):
+    from dumptriage_mcp import snippets as snippets_mod
+
+    me = tmp_path / "home" / "dev"
+    me.mkdir(parents=True)
+    (tmp_path / root).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: me))
+    monkeypatch.setattr(snippets_mod, "_HOMES", (str(tmp_path / "home"),))
+    monkeypatch.setattr(snippets_mod, "_MOUNTS", (str(tmp_path / "mnt"),))
+    with pytest.raises(SourceRootError):
+        SourceTree(tmp_path / root)
+
+
+def test_a_worktree_inside_a_projects_hidden_directory_is_a_checkout(tmp_path, monkeypatch):
+    me = tmp_path / "home" / "dev"
+    wt = me / "src" / "acme" / ".claude" / "worktrees" / "fix-1"
+    wt.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: me))
+    assert SourceTree(wt).root == wt.resolve()
+
+
+async def test_one_answerable_frame_among_many_keeps_its_whole_window(tmp_path):
+    root = checkout(tmp_path)
+    (root / "wide.c").write_text("\n".join("z" * 100 for _ in range(100)) + "\n")
+    reqs = [request(path="/b/wide.c", line=50, ref_id="r0")] + [request(path=f"/b/gone{n}.c", ref_id=f"g{n}") for n in range(7)]
+    fake = FakeApi(_requests_api(reqs))
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
+    await answer_open_requests(api, DUMP_ID, SourceTree(root))
+    (sent,) = json.loads(fake.requests[-1].content)["excerpts"]
+    assert (sent["start_line"], len(sent["lines"])) == (30, 41)
+
+
+async def test_a_network_error_is_recorded_and_retried_and_a_refusal_ends_the_answering(tmp_path):
+    from dumptriage_mcp.snippets import AnswerSummary, answer_until_done
+
+    calls = {"n": 0}
+
+    def flaky(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ConnectError("boom", request=req)
+        return httpx.Response(403, json={"detail": "source_snippets_off"})
+
+    routes = _analysis([request()])
+    routes[("POST", f"/api/v1/dumps/{DUMP_ID}/source-excerpts")] = flaky
+    fake = FakeApi(routes)
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
+    summary = AnswerSummary()
+    status = await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, max_seconds=5, poll=0.01)
+    assert calls["n"] == 2  # retried after the network error, stopped at the 403
+    assert status == "processing" and "source_snippets_off" in summary.error and summary.fatal
+
+
+async def test_an_unexpected_error_is_reported_not_lost(tmp_path, monkeypatch):
+    from dumptriage_mcp import snippets as snippets_mod
+    from dumptriage_mcp.snippets import AnswerSummary, answer_until_done
+
+    async def broken(*a, **k):
+        raise KeyError("ref_id")
+
+    monkeypatch.setattr(snippets_mod, "answer_open_requests", broken)
+    fake = FakeApi(_analysis([request()]))
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
+    summary = AnswerSummary()
+    await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, max_seconds=5, poll=0.01)
+    assert "source answering stopped" in summary.error
+
+
+async def test_a_reupload_with_another_checkout_replaces_the_answering_and_keeps_the_record(tmp_path, fast_polls):
+    dump = tmp_path / "crash.dmp"
+    dump.write_bytes(b"MDMP")
+    wrong = tmp_path / "wrong"
+    (wrong / "src").mkdir(parents=True)
+    right = checkout(tmp_path)
+    fake = FakeApi(_analysis([request()]))
+    async with Client(fake.client()) as client:
+        await client.call_tool("upload_dump", {"path": str(dump), "source_root": str(wrong)})
+        await client.call_tool("upload_dump", {"path": str(dump), "source_root": str(right)})
+        result = structured(await client.call_tool("get_dump", {"dump_id": DUMP_ID, "wait_seconds": 5}))
+        more = structured(await client.call_tool("answer_source_requests", {"dump_id": DUMP_ID, "source_root": str(right)}))
+    assert result["source_requests"]["accepted"] == ["r1"]
+    assert more["accepted"] == ["r1", "r1"]  # the same dump's record, not a fresh one

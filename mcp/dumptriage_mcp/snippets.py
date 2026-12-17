@@ -20,9 +20,12 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from .api import FINAL_STATUSES, ApiError
 
@@ -97,14 +100,33 @@ def file_lines(text: str) -> list[str]:
     return lines
 
 
+# Directories that hold users' homes, and where other disks are mounted: neither they nor anything one level below them
+# (someone's home, a whole mounted drive such as WSL's /mnt/c) is a checkout.
+_HOMES = ("/home", "/Users", "C:/Users")
+_MOUNTS = ("/mnt", "/media", "/Volumes", "/run/media")
+
+
+def _fold(path: Path) -> Path:
+    # macOS and Windows compare paths without case, so `/users` is `/Users` there.
+    return Path(str(path).casefold()) if sys.platform in ("darwin", "win32") else path
+
+
 def _too_broad(path: Path) -> bool:
-    """A filesystem root, the home directory or any directory above it (`/home`, `/Users`, `C:\\Users`), or a hidden
-    directory (`~/.config`): none is a checkout, and each puts other projects or a user's settings in reach."""
-    home = Path(os.path.normcase(Path.home().resolve()))
-    norm = Path(os.path.normcase(path))
-    return norm == Path(norm.anchor) or home == norm or home.is_relative_to(norm) or any(
-        part.startswith(".") for part in path.parts[1:]
-    )
+    """A filesystem root; the home directory or any directory above it; a directory of homes or someone's home in it;
+    a mount point or a whole mounted drive; a hidden directory, or anything in a hidden directory of the home
+    (`~/.config/app`). None is a checkout, and each puts other projects, other users' files or settings in reach. A
+    hidden directory inside a project (`<repo>/.claude/worktrees/x`) is fine."""
+    p = _fold(path)
+    home = _fold(Path.home().resolve())
+    homes = {_fold(Path(h)) for h in _HOMES} | {home.parent}
+    mounts = {_fold(Path(m)) for m in _MOUNTS}
+    if p == Path(p.anchor) or home.is_relative_to(p):
+        return True
+    if p in homes or p.parent in homes or p in mounts or p.parent in mounts:
+        return True
+    if p.name.startswith("."):
+        return True
+    return p.is_relative_to(home) and p.relative_to(home).parts[0].startswith(".")
 
 
 class SourceTree:
@@ -224,6 +246,8 @@ class AnswerSummary:
     # Bytes of the answers the API accepted: what is left of the dump's budget is MAX_EXCERPT_BYTES minus this.
     sent_bytes: int = 0
     error: str | None = None
+    fatal: bool = False  # the error is one retrying won't change
+    first_request_at: float | None = None  # loop time the first open request was seen (answer_until_done)
 
     def merge(self, other: AnswerSummary) -> None:
         self.accepted += other.accepted
@@ -233,6 +257,7 @@ class AnswerSummary:
         self.open_requests = other.open_requests
         self.sent_bytes += other.sent_bytes
         self.error = other.error or self.error
+        self.fatal = self.fatal or other.fatal
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -245,14 +270,30 @@ class AnswerSummary:
         }
 
 
+# An API answer that retrying won't change: the account or key refuses it, the dump is gone, or the post is malformed.
+_FATAL_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
+
+
+def _is_fatal(exc: Exception) -> bool:
+    return isinstance(exc, ApiError) and exc.status in _FATAL_STATUSES
+
+
+def _size(answer: dict[str, Any]) -> int:
+    return len("\n".join(answer["lines"]).encode("utf-8"))
+
+
 async def answer_open_requests(
     api, dump_id: str, tree: SourceTree, skip: set[str] | None = None, sent_bytes: int = 0
 ) -> AnswerSummary:
     """Reads the dump's open requests and answers each one the checkout can, in the order asked (the faulting frame
-    first). What is left of the dump's budget (`sent_bytes` already went on earlier passes) is shared out evenly, so
-    no answer, a stale one from an earlier analysis included, leaves the others nothing. `skip` holds ref_ids found
-    unanswerable on an earlier pass, so a poll loop does not re-read them; new ones are added to it. The checkout is
-    indexed and read in a thread: a large one must not block the server's event loop."""
+    first). What is left of the dump's budget (`sent_bytes` went on earlier passes) is shared between the answers the
+    checkout has, smallest first, each taking at most an even share of what is still free and leaving what it doesn't
+    use to the rest: no answer, a stale one from an earlier analysis included, leaves the others nothing, and none is
+    cut more than it must be. `skip` holds ref_ids found unanswerable on an earlier pass, so a poll loop does not
+    re-read them; new ones are added to it. The checkout is indexed and read in a thread, off the event loop.
+
+    A failed post ends the pass with `error` set, keeping what earlier posts got accepted; the caller decides whether
+    to try again (_is_fatal)."""
     requests, _ = await api.get_json(f"/api/v1/dumps/{dump_id}/source-requests")
     summary = AnswerSummary()
     wanted = [r for r in requests if r.get("state") == "open" and r.get("ref_id") not in (skip or ())]
@@ -260,53 +301,89 @@ async def answer_open_requests(
     if not wanted:
         return summary
     await asyncio.to_thread(tree.ensure_index)
-    share = max(0, MAX_EXCERPT_BYTES - sent_bytes) // len(wanted)
-    answers = []
+    free = max(0, MAX_EXCERPT_BYTES - sent_bytes)
+    full: dict[str, dict[str, Any]] = {}
     for request in wanted:
-        answer, why = await asyncio.to_thread(excerpt_for, tree, request, share)
+        answer, why = await asyncio.to_thread(excerpt_for, tree, request, free)
         if answer is None:
             summary.unanswered[request["ref_id"]] = why
             if skip is not None and why != "over_share":
                 skip.add(request["ref_id"])
         else:
-            answers.append(answer)
-    sizes = {a["ref_id"]: len("\n".join(a["lines"]).encode("utf-8")) for a in answers}
+            full[request["ref_id"]] = answer
+    by_ref = {r["ref_id"]: r for r in wanted}
+    if sum(_size(a) for a in full.values()) > free:
+        left = len(full)
+        for ref in sorted(full, key=lambda ref: _size(full[ref])):
+            share = free // left
+            if _size(full[ref]) > share:
+                narrowed, why = await asyncio.to_thread(excerpt_for, tree, by_ref[ref], share)
+                if narrowed is None:
+                    summary.unanswered[ref] = why
+                    del full[ref]
+                    left -= 1
+                    continue
+                full[ref] = narrowed
+            free -= _size(full[ref])
+            left -= 1
+    answers = [full[r["ref_id"]] for r in wanted if r["ref_id"] in full]
     for i in range(0, len(answers), MAX_ANSWERS_PER_POST):
-        result = await api.post_json(
-            f"/api/v1/dumps/{dump_id}/source-excerpts", {"excerpts": answers[i : i + MAX_ANSWERS_PER_POST]}
-        )
+        batch = answers[i : i + MAX_ANSWERS_PER_POST]
+        try:
+            result = await api.post_json(f"/api/v1/dumps/{dump_id}/source-excerpts", {"excerpts": batch})
+        except (ApiError, httpx.HTTPError) as exc:
+            summary.error, summary.fatal = str(exc), _is_fatal(exc)
+            break
         accepted = result.get("accepted", [])
         summary.accepted += accepted
         summary.already_answered += result.get("already_answered", [])
         summary.over_budget += result.get("over_budget", [])
-        summary.sent_bytes += sum(sizes.get(ref, 0) for ref in accepted)
+        summary.sent_bytes += sum(_size(a) for a in batch if a["ref_id"] in accepted)
     return summary
 
 
-# How long to keep answering a dump: the API waits at most 600 s for snippets (source_wait_seconds).
+# The API opens a dump's requests once the debugger has run, which can be long after the upload (queue, worker boot,
+# symbols), and then waits at most 600 s for answers (source_wait_seconds). So the answering lasts until the analysis
+# is final, at most ANSWER_MAX_SECONDS, and at most ANSWER_WINDOW_SECONDS after the first open request is seen.
 ANSWER_WINDOW_SECONDS = 600
+ANSWER_MAX_SECONDS = 3600
 ANSWER_POLL_SECONDS = 5.0
 
 
 async def answer_until_done(
-    api, dump_id: str, tree: SourceTree, summary: AnswerSummary, wait_seconds: float = ANSWER_WINDOW_SECONDS,
+    api, dump_id: str, tree: SourceTree, summary: AnswerSummary, max_seconds: float = ANSWER_MAX_SECONDS,
     poll: float | None = None,
 ) -> str | None:
-    """Answers the dump's source requests on each poll until its analysis is final or `wait_seconds` run out, adding
-    each pass to `summary`; returns the last status. An API refusal (snippets off, say) ends the answering and is
-    recorded in `summary.error`, not raised, so what was already sent is still reported."""
+    """Answers the dump's source requests on each poll until its analysis is final or the time is up (above), adding
+    each pass to `summary`; returns the last status. Never raises: a refusal retrying won't change (snippets off, the
+    dump gone) ends the answering, a passing one (429, 5xx, the network) is retried on the next poll, and either is
+    recorded in `summary.error`, so what was already sent is still reported."""
     poll = ANSWER_POLL_SECONDS if poll is None else poll
     skip: set[str] = set()
-    deadline = loop_time() + wait_seconds
+    deadline = loop_time() + max_seconds
     status = None
     while True:
         try:
             dump, _ = await api.get_json(f"/api/v1/dumps/{dump_id}")
             status = dump.get("status")
             if status not in FINAL_STATUSES:
-                summary.merge(await answer_open_requests(api, dump_id, tree, skip, summary.sent_bytes))
-        except ApiError as exc:
+                passed = await answer_open_requests(api, dump_id, tree, skip, summary.sent_bytes)
+                summary.merge(passed)
+                if passed.open_requests and summary.first_request_at is None:
+                    summary.first_request_at = loop_time()
+                    deadline = min(deadline, summary.first_request_at + ANSWER_WINDOW_SECONDS)
+                if passed.fatal:
+                    return status
+                if passed.error is None:
+                    summary.error = None  # a passing error is cleared once a pass goes through
+        except (ApiError, httpx.HTTPError) as exc:
             summary.error = str(exc)
+            if _is_fatal(exc):
+                return status
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a background task must report, not die silently
+            summary.error = f"source answering stopped: {exc!r}"
             return status
         if status in FINAL_STATUSES or loop_time() >= deadline:
             return status

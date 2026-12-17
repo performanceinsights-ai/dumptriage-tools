@@ -15,9 +15,11 @@ import asyncio
 import json
 import sys
 
+import httpx
+
 from .api import ApiError, ConfigError, DumpTriageApi, local_file
 from .snippets import (
-    ANSWER_WINDOW_SECONDS,
+    ANSWER_MAX_SECONDS,
     AnswerSummary,
     SourceRootError,
     SourceTree,
@@ -49,7 +51,11 @@ def parser() -> argparse.ArgumentParser:
     ans.add_argument("dump_id")
     for s in (up, ans):
         s.add_argument("--root", required=True, help="the checkout of the code the crashing modules were built from")
-        s.add_argument("--wait", type=float, default=ANSWER_WINDOW_SECONDS, help=f"seconds to keep answering (default {ANSWER_WINDOW_SECONDS})")
+        s.add_argument(
+            "--wait", type=float, default=ANSWER_MAX_SECONDS,
+            help=f"at most this many seconds to keep answering (default {ANSWER_MAX_SECONDS}); it also ends 600 s after "
+            "the first request, or when the analysis finishes",
+        )
     return p
 
 
@@ -60,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, SourceRootError, OSError) as exc:
         print(f"dumptriage-source: {exc}", file=sys.stderr)
         return 2
-    except ApiError as exc:
+    except (ApiError, httpx.HTTPError) as exc:  # the upload, or the first call: answering itself never raises
         print(f"dumptriage-source: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))

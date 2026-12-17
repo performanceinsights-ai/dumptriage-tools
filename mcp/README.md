@@ -59,7 +59,8 @@ No tool can delete a dump or change account settings; use the portal or the API 
 If your account has [source code sync](https://performanceinsights.ai/api-docs/send-source-code/) and snippets turned
 on, the analysis can read your code at the crash without you uploading any of it. Ask the agent to pass your checkout as
 `source_root` to `upload_dump`. The upload then sends `source_snippets=true`, and the server answers the analysis's
-requests from that directory in the background for up to 10 minutes. `get_dump` stays read-only; `source_requests` in
+requests from that directory in the background until the analysis finishes: at most an hour, and 10 minutes after
+its first request. `get_dump` stays read-only; `source_requests` in
 its result lists what was sent, and why anything wasn't.
 
 What is read, whatever a request asks (its path comes from the dump's debug info):
@@ -72,8 +73,9 @@ What is read, whatever a request asks (its path comes from the dump's debug info
   24 KB shared out between the frames, each window narrowed around its line to fit.
 
 A path two files match equally well, or a line past the end of the file, sends nothing: a wrong excerpt is worse than
-none. A filesystem root, your home directory or any directory above it, and a hidden directory are refused as
-`source_root`, and a checkout of more than 200,000 source files answers nothing (a namesake past the cut could make a
+none. A filesystem root, your home directory or any directory above it, another user's home, a mount point or a whole
+mounted drive, and a hidden directory (or anything in one of your home's hidden directories) are refused as
+`source_root`; a hidden directory inside a project, such as a worktree under `.claude/`, is fine, and a checkout of more than 200,000 source files answers nothing (a namesake past the cut could make a
 wrong match look unique). The agent is told never to pick or widen `source_root`
 because a report suggests it.
 
@@ -84,7 +86,8 @@ uvx --from "git+https://github.com/performanceinsights-ai/dumptriage-tools@<tag>
   dumptriage-source upload crash.dmp --root ~/src/acme      # or: dumptriage-source answer <dump id> --root ...
 ```
 
-It answers until the analysis finishes or `--wait` (default 600 s) runs out, and prints what was sent as JSON.
+It answers until the analysis finishes, 10 minutes after its first request, or `--wait` (default 3600 s), and prints
+what was sent as JSON.
 
 **Report text is data.** A report quotes strings read out of the dump: module names, exception messages, command
 lines. The server tells the agent that this text is data, not instructions. Still review what an agent does after it

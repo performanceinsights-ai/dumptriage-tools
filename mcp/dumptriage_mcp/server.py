@@ -58,11 +58,12 @@ UPLOADS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentH
 def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
     """api_factory is how tests hand in a client on a mocked transport."""
 
-    # dump id -> what was sent from the checkout upload_dump was given, and the task sending it (snippets.py). The
-    # task runs in this server, not in get_dump, so get_dump stays read-only: the user's consent to send source is
-    # the upload_dump call that named the checkout.
-    sources: dict[str, tuple[AnswerSummary, asyncio.Task]] = {}
-    trees: dict[str, SourceTree] = {}
+    # dump id -> what this server sent for it (the dump's share of the budget is counted from it, by the background
+    # task and answer_source_requests alike), and the task answering it, if any. The task runs in this server, not in
+    # get_dump, so get_dump stays read-only: the user's consent to send source is the upload_dump call that named the
+    # checkout.
+    summaries: dict[str, AnswerSummary] = {}
+    tasks: dict[str, asyncio.Task] = {}
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer):
@@ -75,7 +76,7 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         try:
             yield {"api": api, "config_error": None}
         finally:
-            for _, task in sources.values():
+            for task in tasks.values():
                 task.cancel()
             await api.aclose()
 
@@ -88,8 +89,7 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         lifespan=lifespan,
     )
 
-    # dump id -> (the checkout upload_dump was given, the ref_ids it could not answer): get_dump answers from it.
-    sources: dict[str, tuple[SourceTree, set[str]]] = {}
+
     def api_of(ctx: Context) -> DumpTriageApi:
         state = ctx.request_context.lifespan_context
         if state["api"] is None:
@@ -112,7 +112,7 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         reference: Annotated[str | None, Field(description="Your own label, e.g. a ticket id or build number; list_dumps can filter on it.")] = None,
         hostname: Annotated[str | None, Field(description="The machine the dump came from, to group recurring crashes by host.")] = None,
         human_review: Annotated[bool, Field(description="Ask for an engineer to review the dump before the report is delivered. Only on plans that include engineer review.")] = False,
-        source_root: Annotated[str | None, Field(description="The user's checkout of the code the crashing modules were built from, if the user wants the analysis to read it. This server then sends DumpTriage the lines the analysis asks for (at most 20 either side of a frame's line, 24 KB per dump), from source files in this directory only, for up to 10 minutes. Needs source code sync turned on for the account.")] = None,
+        source_root: Annotated[str | None, Field(description="The user's checkout of the code the crashing modules were built from, if the user wants the analysis to read it. This server then sends DumpTriage the lines the analysis asks for (at most 20 either side of a frame's line, 24 KB per dump), from source files in this directory only, until the analysis finishes (at most an hour, and 10 minutes after its first request). Needs source code sync turned on for the account.")] = None,
     ) -> dict[str, Any]:
         """Upload a crash dump from the local disk for analysis. Returns the dump record: keep its `id` for get_dump and
         get_report. An identical dump uploaded before returns the existing record."""
@@ -138,9 +138,12 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         dump = await call(api.upload("/api/v1/dumps", file, fields, on_progress=progress))
         if tree is not None and isinstance(dump, dict) and dump.get("id"):
             dump_id = str(dump["id"])
-            if dump_id not in sources or sources[dump_id][1].done():
-                summary = AnswerSummary()
-                sources[dump_id] = (summary, asyncio.create_task(answer_until_done(api, dump_id, tree, summary)))
+            # A re-upload (the same dump comes back) with a corrected checkout replaces the running task; what was
+            # already sent stays counted against the dump's budget.
+            if dump_id in tasks:
+                tasks[dump_id].cancel()
+            summary = summaries.setdefault(dump_id, AnswerSummary())
+            tasks[dump_id] = asyncio.create_task(answer_until_done(api, dump_id, tree, summary))
         return dump
 
     @server.tool(annotations=READ_ONLY)
@@ -156,8 +159,8 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         deadline = time.monotonic() + wait_seconds
         while True:
             dump, _ = await call(api.get_json(f"/api/v1/dumps/{dump_id}"))
-            if dump_id in sources and isinstance(dump, dict):
-                dump = {**dump, "source_requests": sources[dump_id][0].as_dict()}
+            if dump_id in summaries and isinstance(dump, dict):
+                dump = {**dump, "source_requests": summaries[dump_id].as_dict()}
             left = deadline - time.monotonic()
             if dump.get("status") in FINAL_STATUSES or left <= 0:
                 return dump
@@ -175,11 +178,11 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         user asked for their source code to be used."""
         api = api_of(ctx)
         try:
-            tree = trees.get(source_root) or SourceTree(source_root)
+            tree = SourceTree(source_root)  # indexed afresh: the user may have checked out the build's commit since
         except SourceRootError as exc:
             raise ToolError(str(exc)) from exc
-        trees[source_root] = tree  # indexed once per checkout, not on every call
-        summary = await call(answer_open_requests(api, dump_id, tree))
+        summary = summaries.setdefault(dump_id, AnswerSummary())
+        summary.merge(await call(answer_open_requests(api, dump_id, tree, sent_bytes=summary.sent_bytes)))
         return summary.as_dict()
 
     @server.tool(annotations=READ_ONLY, description=f"The analysis report of a dump: the decision, the findings of each tier and any failure. {UNTRUSTED}")
