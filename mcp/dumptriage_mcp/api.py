@@ -11,9 +11,10 @@ import ipaddress
 import json
 import os
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -25,6 +26,10 @@ UPLOAD_TIMEOUT = httpx.Timeout(connect=30.0, read=None, write=None, pool=30.0)
 CALL_TIMEOUT = httpx.Timeout(60.0, connect=30.0)
 
 _HASH_CHUNK = 4 * 1024 * 1024
+
+# DumpStatus values (openapi.customer.json) after which waiting longer changes nothing. `escalated` means an engineer
+# reviews the dump: that takes hours, not a tool call, so the wait ends there too.
+FINAL_STATUSES = frozenset({"delivered", "escalated", "failed", "expired"})
 
 
 class ConfigError(Exception):
@@ -152,7 +157,7 @@ class DumpTriageApi:
         )
 
     @classmethod
-    def from_env(cls) -> "DumpTriageApi":
+    def from_env(cls) -> DumpTriageApi:
         return cls(os.environ.get("DUMPTRIAGE_API_KEY", ""), os.environ.get("DUMPTRIAGE_API_URL") or DEFAULT_BASE_URL)
 
     async def aclose(self) -> None:
@@ -162,6 +167,9 @@ class DumpTriageApi:
         clean = {k: v for k, v in (params or {}).items() if v is not None}
         response = _check(await self._client.get(path, params=clean))
         return response.json(), response.headers
+
+    async def post_json(self, path: str, body: dict[str, Any]) -> Any:
+        return _check(await self._client.post(path, json=body)).json()
 
     async def upload(
         self,
