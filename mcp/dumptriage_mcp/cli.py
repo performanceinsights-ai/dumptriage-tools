@@ -20,6 +20,7 @@ import httpx
 from .api import ApiError, ConfigError, DumpTriageApi, local_file
 from .snippets import (
     ANSWER_MAX_SECONDS,
+    ANSWER_WINDOW_SECONDS,
     AnswerSummary,
     SourceRootError,
     SourceTree,
@@ -53,8 +54,8 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--root", required=True, help="the checkout of the code the crashing modules were built from")
         s.add_argument(
             "--wait", type=float, default=ANSWER_MAX_SECONDS,
-            help=f"at most this many seconds to keep answering (default {ANSWER_MAX_SECONDS}); it also ends 600 s after "
-            "the first request, or when the analysis finishes",
+            help=f"at most this many seconds to keep answering (default {ANSWER_MAX_SECONDS}); it also ends "
+            f"{ANSWER_WINDOW_SECONDS} s after the first request, or when the analysis finishes",
         )
     return p
 

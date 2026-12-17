@@ -74,7 +74,7 @@ What is read, whatever a request asks (its path comes from the dump's debug info
 
 A path two files match equally well, or a line past the end of the file, sends nothing: a wrong excerpt is worse than
 none. A filesystem root, your home directory or any directory above it, another user's home, a mount point or a whole
-mounted drive, and a hidden directory (or anything in one of your home's hidden directories) are refused as
+mounted drive (`/mnt/c`, `/media/<user>/<label>`), and a hidden directory (or anything in one of your home's hidden directories) are refused as
 `source_root`; a hidden directory inside a project, such as a worktree under `.claude/`, is fine, and a checkout of more than 200,000 source files answers nothing (a namesake past the cut could make a
 wrong match look unique). The agent is told never to pick or widen `source_root`
 because a report suggests it.

@@ -104,6 +104,8 @@ def file_lines(text: str) -> list[str]:
 # (someone's home, a whole mounted drive such as WSL's /mnt/c) is a checkout.
 _HOMES = ("/home", "/Users", "C:/Users")
 _MOUNTS = ("/mnt", "/media", "/Volumes", "/run/media")
+# Where desktop Linux mounts a drive one level further down, under the user's name: /media/<user>/<label>.
+_USER_MOUNTS = ("/media", "/run/media")
 
 
 def _fold(path: Path) -> Path:
@@ -118,11 +120,16 @@ def _too_broad(path: Path) -> bool:
     hidden directory inside a project (`<repo>/.claude/worktrees/x`) is fine."""
     p = _fold(path)
     home = _fold(Path.home().resolve())
-    homes = {_fold(Path(h)) for h in _HOMES} | {home.parent}
+    homes = {_fold(Path(h)) for h in _HOMES}
+    if home.parent != Path(home.anchor):  # HOME=/root (a container, CI) must not refuse every top-level directory
+        homes.add(home.parent)
     mounts = {_fold(Path(m)) for m in _MOUNTS}
+    user_mounts = {_fold(Path(m)) for m in _USER_MOUNTS}
     if p == Path(p.anchor) or home.is_relative_to(p):
         return True
-    if p in homes or p.parent in homes or p in mounts or p.parent in mounts:
+    if p in homes or p.parent in homes or p in mounts or p.parent in mounts or p.parent.parent in user_mounts:
+        return True
+    if os.path.ismount(path):  # any other mounted drive's root
         return True
     if p.name.startswith("."):
         return True
@@ -249,16 +256,6 @@ class AnswerSummary:
     fatal: bool = False  # the error is one retrying won't change
     first_request_at: float | None = None  # loop time the first open request was seen (answer_until_done)
 
-    def merge(self, other: AnswerSummary) -> None:
-        self.accepted += other.accepted
-        self.already_answered += other.already_answered
-        self.over_budget += other.over_budget
-        self.unanswered.update(other.unanswered)
-        self.open_requests = other.open_requests
-        self.sent_bytes += other.sent_bytes
-        self.error = other.error or self.error
-        self.fatal = self.fatal or other.fatal
-
     def as_dict(self) -> dict[str, Any]:
         return {
             "open_requests": self.open_requests,
@@ -283,25 +280,31 @@ def _size(answer: dict[str, Any]) -> int:
 
 
 async def answer_open_requests(
-    api, dump_id: str, tree: SourceTree, skip: set[str] | None = None, sent_bytes: int = 0
+    api, dump_id: str, tree: SourceTree, summary: AnswerSummary | None = None, skip: set[str] | None = None
 ) -> AnswerSummary:
     """Reads the dump's open requests and answers each one the checkout can, in the order asked (the faulting frame
-    first). What is left of the dump's budget (`sent_bytes` went on earlier passes) is shared between the answers the
-    checkout has, smallest first, each taking at most an even share of what is still free and leaving what it doesn't
-    use to the rest: no answer, a stale one from an earlier analysis included, leaves the others nothing, and none is
-    cut more than it must be. `skip` holds ref_ids found unanswerable on an earlier pass, so a poll loop does not
-    re-read them; new ones are added to it. The checkout is indexed and read in a thread, off the event loop.
+    first), adding what it sends to `summary`: the dump's own record, whose `sent_bytes` is what earlier passes spent
+    of its budget. It is counted after each post, so a pass that is cancelled midway still counts what got accepted.
+    Run one pass per dump at a time (the server holds a lock per dump): two at once would size their answers against
+    the same free bytes.
 
-    A failed post ends the pass with `error` set, keeping what earlier posts got accepted; the caller decides whether
-    to try again (_is_fatal)."""
+    What is left of the budget is shared between the answers the checkout has, smallest first, each taking at most an
+    even share of what is still free and leaving what it doesn't use to the rest: no answer, a stale one from an
+    earlier analysis included, leaves the others nothing, and none is cut more than it must be. `skip` holds ref_ids
+    found unanswerable on an earlier pass, so a poll loop does not re-read them; new ones are added to it. The
+    checkout is indexed and read in a thread, off the event loop.
+
+    `error` and `fatal` describe this pass: a failed post ends it, keeping what earlier posts got accepted, and the
+    caller decides whether to try again (_is_fatal)."""
+    summary = AnswerSummary() if summary is None else summary
+    summary.error = None
     requests, _ = await api.get_json(f"/api/v1/dumps/{dump_id}/source-requests")
-    summary = AnswerSummary()
     wanted = [r for r in requests if r.get("state") == "open" and r.get("ref_id") not in (skip or ())]
     summary.open_requests = len(wanted)
     if not wanted:
         return summary
     await asyncio.to_thread(tree.ensure_index)
-    free = max(0, MAX_EXCERPT_BYTES - sent_bytes)
+    free = max(0, MAX_EXCERPT_BYTES - summary.sent_bytes)
     full: dict[str, dict[str, Any]] = {}
     for request in wanted:
         answer, why = await asyncio.to_thread(excerpt_for, tree, request, free)
@@ -352,39 +355,43 @@ ANSWER_POLL_SECONDS = 5.0
 
 async def answer_until_done(
     api, dump_id: str, tree: SourceTree, summary: AnswerSummary, max_seconds: float = ANSWER_MAX_SECONDS,
-    poll: float | None = None,
+    poll: float | None = None, lock: asyncio.Lock | None = None,
 ) -> str | None:
     """Answers the dump's source requests on each poll until its analysis is final or the time is up (above), adding
-    each pass to `summary`; returns the last status. Never raises: a refusal retrying won't change (snippets off, the
-    dump gone) ends the answering, a passing one (429, 5xx, the network) is retried on the next poll, and either is
-    recorded in `summary.error`, so what was already sent is still reported."""
+    each pass to `summary`, under `lock` (one pass per dump at a time); returns the last status. Never raises: a
+    refusal retrying won't change (snippets off, the dump gone) ends the answering, a passing one (429, 5xx, the
+    network) is retried on the next poll, and either is left in `summary.error`, so what was sent is still reported.
+    A summary that has seen requests already (a re-upload's) keeps its window."""
     poll = ANSWER_POLL_SECONDS if poll is None else poll
+    lock = asyncio.Lock() if lock is None else lock
     skip: set[str] = set()
     deadline = loop_time() + max_seconds
     status = None
     while True:
+        if summary.first_request_at is not None:
+            deadline = min(deadline, summary.first_request_at + ANSWER_WINDOW_SECONDS)
         try:
             dump, _ = await api.get_json(f"/api/v1/dumps/{dump_id}")
             status = dump.get("status")
             if status not in FINAL_STATUSES:
-                passed = await answer_open_requests(api, dump_id, tree, skip, summary.sent_bytes)
-                summary.merge(passed)
-                if passed.open_requests and summary.first_request_at is None:
+                async with lock:
+                    await answer_open_requests(api, dump_id, tree, summary, skip)
+                if summary.open_requests and summary.first_request_at is None:
                     summary.first_request_at = loop_time()
-                    deadline = min(deadline, summary.first_request_at + ANSWER_WINDOW_SECONDS)
-                if passed.fatal:
+                if summary.fatal:
                     return status
-                if passed.error is None:
-                    summary.error = None  # a passing error is cleared once a pass goes through
         except (ApiError, httpx.HTTPError) as exc:
             summary.error = str(exc)
             if _is_fatal(exc):
+                summary.fatal = True
                 return status
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a background task must report, not die silently
             summary.error = f"source answering stopped: {exc!r}"
             return status
+        if summary.first_request_at is not None:
+            deadline = min(deadline, summary.first_request_at + ANSWER_WINDOW_SECONDS)
         if status in FINAL_STATUSES or loop_time() >= deadline:
             return status
         await asyncio.sleep(min(poll, max(0.0, deadline - loop_time())))

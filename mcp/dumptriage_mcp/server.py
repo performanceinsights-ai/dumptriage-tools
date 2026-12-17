@@ -64,6 +64,7 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
     # checkout.
     summaries: dict[str, AnswerSummary] = {}
     tasks: dict[str, asyncio.Task] = {}
+    locks: dict[str, asyncio.Lock] = {}  # one answering pass per dump at a time (snippets.answer_open_requests)
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer):
@@ -143,7 +144,9 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
             if dump_id in tasks:
                 tasks[dump_id].cancel()
             summary = summaries.setdefault(dump_id, AnswerSummary())
-            tasks[dump_id] = asyncio.create_task(answer_until_done(api, dump_id, tree, summary))
+            summary.fatal = False  # a new checkout gets its own try
+            lock = locks.setdefault(dump_id, asyncio.Lock())
+            tasks[dump_id] = asyncio.create_task(answer_until_done(api, dump_id, tree, summary, lock=lock))
         return dump
 
     @server.tool(annotations=READ_ONLY)
@@ -182,7 +185,8 @@ def build_server(api_factory=DumpTriageApi.from_env) -> MCPServer:
         except SourceRootError as exc:
             raise ToolError(str(exc)) from exc
         summary = summaries.setdefault(dump_id, AnswerSummary())
-        summary.merge(await call(answer_open_requests(api, dump_id, tree, sent_bytes=summary.sent_bytes)))
+        async with locks.setdefault(dump_id, asyncio.Lock()):
+            await call(answer_open_requests(api, dump_id, tree, summary))
         return summary.as_dict()
 
     @server.tool(annotations=READ_ONLY, description=f"The analysis report of a dump: the decision, the findings of each tier and any failure. {UNTRUSTED}")

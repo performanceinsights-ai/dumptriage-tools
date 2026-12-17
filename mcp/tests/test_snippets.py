@@ -114,7 +114,7 @@ async def test_only_open_requests_are_answered_and_the_unanswerable_are_remember
     fake = FakeApi(_requests_api([request(), request(ref_id="r2", state="answered"), request(path="/x/gone.c", ref_id="r3")]))
     api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
     skip: set[str] = set()
-    summary = await answer_open_requests(api, DUMP_ID, SourceTree(checkout(tmp_path)), skip)
+    summary = await answer_open_requests(api, DUMP_ID, SourceTree(checkout(tmp_path)), skip=skip)
     assert summary.as_dict() == {"open_requests": 2, "accepted": ["r1"], "already_answered": [], "over_budget": [],
                                  "unanswered": {"r3": "not_found"}}
     assert skip == {"r3"}
@@ -365,3 +365,70 @@ async def test_a_reupload_with_another_checkout_replaces_the_answering_and_keeps
         more = structured(await client.call_tool("answer_source_requests", {"dump_id": DUMP_ID, "source_root": str(right)}))
     assert result["source_requests"]["accepted"] == ["r1"]
     assert more["accepted"] == ["r1", "r1"]  # the same dump's record, not a fresh one
+
+
+# --- review round 3 (dumptriage-tools#92) ---------------------------------------------------------------------------
+
+
+def test_a_top_level_checkout_is_fine_when_home_is_slash_root(monkeypatch):
+    """A container or CI job runs as root with WORKDIR /app: /root's parent is /, which must not refuse /app."""
+    from dumptriage_mcp import snippets as snippets_mod
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/root")))
+    assert not snippets_mod._too_broad(Path("/app/acme"))
+    assert not snippets_mod._too_broad(Path("/workspace/src"))
+    assert snippets_mod._too_broad(Path("/root")) and snippets_mod._too_broad(Path("/"))
+
+
+@pytest.mark.parametrize("parts", [("media", "rob", "DATA"), ("run", "media", "rob", "DATA")])
+def test_a_drive_mounted_under_the_users_name_is_not_a_checkout(tmp_path, monkeypatch, parts):
+    from dumptriage_mcp import snippets as snippets_mod
+
+    drive = tmp_path.joinpath(*parts)
+    drive.mkdir(parents=True)
+    monkeypatch.setattr(snippets_mod, "_USER_MOUNTS", (str(tmp_path / "media"), str(tmp_path / "run" / "media")))
+    with pytest.raises(SourceRootError):
+        SourceTree(drive)
+    (drive / "projects" / "acme").mkdir(parents=True)
+    assert SourceTree(drive / "projects" / "acme")  # a project on the drive is fine
+
+
+async def test_bytes_count_after_each_post_so_a_cancelled_pass_still_counts(tmp_path):
+    from dumptriage_mcp.snippets import AnswerSummary
+
+    root = checkout(tmp_path)
+    for n in range(9):
+        (root / f"f{n}.c").write_text(SRC)
+    reqs = [request(path=f"/b/f{n}.c", ref_id=f"r{n}") for n in range(9)]
+    posts = {"n": 0}
+
+    def second_post_hangs(req):
+        posts["n"] += 1
+        if posts["n"] == 2:
+            raise httpx.ReadTimeout("slow", request=req)
+        body = json.loads(req.content)
+        return httpx.Response(200, json={"accepted": [e["ref_id"] for e in body["excerpts"]], "already_answered": [],
+                                         "over_budget": [], "secrets_blanked": {}})
+
+    routes = _requests_api(reqs)
+    routes[("POST", f"/api/v1/dumps/{DUMP_ID}/source-excerpts")] = second_post_hangs
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(FakeApi(routes).handler))
+    summary = AnswerSummary()
+    await answer_open_requests(api, DUMP_ID, SourceTree(root), summary)
+    assert len(summary.accepted) == 8 and summary.sent_bytes > 0 and "slow" in summary.error and not summary.fatal
+
+
+async def test_a_reuploads_answering_keeps_the_window_of_the_first_request(tmp_path):
+    from dumptriage_mcp import snippets as snippets_mod
+    from dumptriage_mcp.snippets import AnswerSummary, answer_until_done, loop_time
+
+    fake = FakeApi({
+        ("GET", f"/api/v1/dumps/{DUMP_ID}"): httpx.Response(200, json=dump_row("processing")),
+        ("GET", f"/api/v1/dumps/{DUMP_ID}/source-requests"): httpx.Response(200, json=[]),
+    })
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
+    summary = AnswerSummary()
+    summary.first_request_at = loop_time() - snippets_mod.ANSWER_WINDOW_SECONDS + 0.05  # its window ends in 50 ms
+    started = loop_time()
+    await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, max_seconds=30, poll=0.01)
+    assert loop_time() - started < 5
