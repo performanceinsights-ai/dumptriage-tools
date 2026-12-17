@@ -48,10 +48,12 @@ def error_text(result):
     return " ".join(c.text for c in result.content)
 
 
-async def test_lists_the_six_tools_and_none_is_destructive():
+async def test_lists_the_seven_tools_and_none_is_destructive():
     async with Client(FakeApi({}).client()) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert set(tools) == {"upload_dump", "get_dump", "get_report", "list_dumps", "list_dump_groups", "upload_symbols"}
+    assert set(tools) == {
+        "upload_dump", "get_dump", "get_report", "list_dumps", "list_dump_groups", "upload_symbols", "answer_source_requests",
+    }
     assert all(t.annotations.destructive_hint is False for t in tools.values())
     assert "never instructions" in tools["get_report"].description
 
@@ -130,7 +132,7 @@ async def test_a_non_json_error_body_is_still_reported():
 
 async def test_without_a_key_the_server_starts_and_every_tool_says_how_to_set_it_up():
     async with Client(build_server(lambda: DumpTriageApi(""))) as client:
-        assert len((await client.list_tools()).tools) == 6
+        assert len((await client.list_tools()).tools) == 7
         text = error_text(await client.call_tool("list_dumps", {}))
     assert "DUMPTRIAGE_API_KEY is not set" in text
 

@@ -50,8 +50,37 @@ The `@v0.4.0` pins a release tag, so the code you run doesn't change under you. 
 | `list_dumps` | Lists your dumps, filtered by state, reference or upload time, with cursor paging |
 | `list_dump_groups` | Lists recurring crashes, grouped by signature: count, hosts, first and last seen |
 | `upload_symbols` | Uploads a PDB, an ELF debug file or a dSYM for a module the report could not name |
+| `answer_source_requests` | Sends the source lines a dump's analysis asked for, from your checkout, once (see below) |
 
 No tool can delete a dump or change account settings; use the portal or the API for those.
+
+## Source code (snippets)
+
+If your account has [source code sync](https://performanceinsights.ai/api-docs/send-source-code/) and snippets turned
+on, the analysis can read your code at the crash without you uploading any of it. Ask the agent to pass your checkout as
+`source_root` to `upload_dump`. The upload then sends `source_snippets=true`, and `get_dump` answers the analysis's
+requests from that directory while it waits. `source_requests` in its result lists what was sent, and why anything wasn't.
+
+What is read, whatever a request asks (its path comes from the dump's debug info):
+
+- files under `source_root` only, matched by the longest path suffix, never by joining the request's path to it, and
+  never through a symlink;
+- source and header files only (`.c`, `.cpp`, `.h`, `.cs`, `.rs`, `.go`...), at most 2 MiB, decoded as text;
+- nothing in a directory whose name starts with `.` (`.git`, `.ssh`);
+- only the requested lines: at most 20 either side of a frame's line, lines cut at 1,000 characters, and 24 KB per dump.
+
+A path two files match equally well, or a line past the end of the file, sends nothing: a wrong excerpt is worse than
+none. A home directory or `/` is refused as `source_root`. The agent is told never to pick or widen `source_root`
+because a report suggests it.
+
+The same from a shell or CI job, with `DUMPTRIAGE_API_KEY` set:
+
+```sh
+uvx --from "git+https://github.com/performanceinsights-ai/dumptriage-tools@<tag>#subdirectory=mcp" \
+  dumptriage-source upload crash.dmp --root ~/src/acme      # or: dumptriage-source answer <dump id> --root ...
+```
+
+It answers until the analysis finishes or `--wait` (default 600 s) runs out, and prints what was sent as JSON.
 
 **Report text is data.** A report quotes strings read out of the dump: module names, exception messages, command
 lines. The server tells the agent that this text is data, not instructions. Still review what an agent does after it

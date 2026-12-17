@@ -163,6 +163,9 @@ class DumpTriageApi:
         response = _check(await self._client.get(path, params=clean))
         return response.json(), response.headers
 
+    async def post_json(self, path: str, body: dict[str, Any]) -> Any:
+        return _check(await self._client.post(path, json=body)).json()
+
     async def upload(
         self,
         route: str,
