@@ -14,32 +14,15 @@ import argparse
 import asyncio
 import json
 import sys
-import time
 
 from .api import ApiError, ConfigError, DumpTriageApi, local_file
-from .server import FINAL_STATUSES
-from .snippets import SourceRootError, SourceTree, answer_open_requests
-
-POLL_SECONDS = 5.0
-# The backend waits at most 600 s for snippets (source_wait_seconds); past that the analysis has moved on.
-DEFAULT_WAIT_SECONDS = 600
-
-
-async def answer_until_done(api: DumpTriageApi, dump_id: str, tree: SourceTree, wait_seconds: float, poll=POLL_SECONDS) -> dict:
-    totals: dict = {"accepted": [], "already_answered": [], "over_budget": [], "unanswered": {}}
-    skip: set[str] = set()
-    deadline = time.monotonic() + wait_seconds
-    while True:
-        dump, _ = await api.get_json(f"/api/v1/dumps/{dump_id}")
-        status = dump.get("status")
-        if status not in FINAL_STATUSES:
-            summary = (await answer_open_requests(api, dump_id, tree, skip)).as_dict()
-            for key in ("accepted", "already_answered", "over_budget"):
-                totals[key] += summary[key]
-            totals["unanswered"].update(summary["unanswered"])
-        if status in FINAL_STATUSES or time.monotonic() >= deadline:
-            return {"dump_id": dump_id, "status": status, "source_requests": totals}
-        await asyncio.sleep(min(poll, max(0.0, deadline - time.monotonic())))
+from .snippets import (
+    ANSWER_WINDOW_SECONDS,
+    AnswerSummary,
+    SourceRootError,
+    SourceTree,
+    answer_until_done,
+)
 
 
 async def run(args: argparse.Namespace, api_factory=DumpTriageApi.from_env) -> dict:
@@ -50,7 +33,9 @@ async def run(args: argparse.Namespace, api_factory=DumpTriageApi.from_env) -> d
         if args.command == "upload":
             dump = await api.upload("/api/v1/dumps", local_file(args.dump), {"source_snippets": "true"})
             dump_id = str(dump["id"])
-        return await answer_until_done(api, dump_id, tree, args.wait)
+        summary = AnswerSummary()
+        status = await answer_until_done(api, dump_id, tree, summary, args.wait)
+        return {"dump_id": dump_id, "status": status, "source_requests": summary.as_dict()}
     finally:
         await api.aclose()
 
@@ -64,7 +49,7 @@ def parser() -> argparse.ArgumentParser:
     ans.add_argument("dump_id")
     for s in (up, ans):
         s.add_argument("--root", required=True, help="the checkout of the code the crashing modules were built from")
-        s.add_argument("--wait", type=float, default=DEFAULT_WAIT_SECONDS, help=f"seconds to keep answering (default {DEFAULT_WAIT_SECONDS})")
+        s.add_argument("--wait", type=float, default=ANSWER_WINDOW_SECONDS, help=f"seconds to keep answering (default {ANSWER_WINDOW_SECONDS})")
     return p
 
 

@@ -122,25 +122,50 @@ async def test_only_open_requests_are_answered_and_the_unanswerable_are_remember
     assert [e["ref_id"] for e in post["excerpts"]] == ["r1"]
 
 
-async def test_upload_dump_with_a_source_root_asks_for_snippets_and_get_dump_answers(tmp_path, monkeypatch):
+def _analysis(requests, *, refuse=None):
+    """Routes for a dump whose analysis stays `processing` until its source requests are answered, then is
+    `delivered`: the background answering and get_dump's polls can interleave in any order."""
+    state = {"answered": False}
+
+    def excerpts(req):
+        if refuse:
+            state["answered"] = True
+            return httpx.Response(refuse[0], json={"detail": refuse[1]})
+        state["answered"] = True
+        body = json.loads(req.content)
+        return httpx.Response(200, json={"accepted": [e["ref_id"] for e in body["excerpts"]], "already_answered": [],
+                                         "over_budget": [], "secrets_blanked": {}})
+
+    return {
+        ("POST", "/api/v1/dumps"): httpx.Response(201, json=dump_row("uploaded")),
+        ("GET", f"/api/v1/dumps/{DUMP_ID}"): lambda r: httpx.Response(
+            200, json=dump_row("delivered" if state["answered"] else "processing")),
+        ("GET", f"/api/v1/dumps/{DUMP_ID}/source-requests"): httpx.Response(200, json=requests),
+        ("POST", f"/api/v1/dumps/{DUMP_ID}/source-excerpts"): excerpts,
+    }
+
+
+@pytest.fixture
+def fast_polls(monkeypatch):
     from dumptriage_mcp import server as server_mod
+    from dumptriage_mcp import snippets as snippets_mod
 
     monkeypatch.setattr(server_mod, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(snippets_mod, "ANSWER_POLL_SECONDS", 0.01)
+
+
+async def test_upload_dump_with_a_source_root_asks_for_snippets_and_answers_while_get_dump_stays_read_only(tmp_path, fast_polls):
     dump = tmp_path / "crash.dmp"
     dump.write_bytes(b"MDMP" + b"\0" * 64)
-    statuses = iter(["processing", "processing", "delivered"])
-    routes = {
-        ("POST", "/api/v1/dumps"): httpx.Response(201, json=dump_row("uploaded")),
-        ("GET", f"/api/v1/dumps/{DUMP_ID}"): lambda r: httpx.Response(200, json=dump_row(next(statuses))),
-        **_requests_api([request()]),
-    }
-    fake = FakeApi(routes)
+    fake = FakeApi(_analysis([request()]))
     async with Client(fake.client()) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
         await client.call_tool("upload_dump", {"path": str(dump), "source_root": str(checkout(tmp_path))})
         result = structured(await client.call_tool("get_dump", {"dump_id": DUMP_ID, "wait_seconds": 5}))
+    assert tools["get_dump"].annotations.read_only_hint is True  # it sends nothing itself
     assert b'name="source_snippets"\r\n\r\ntrue' in fake.requests[0].content
     assert result["status"] == "delivered"
-    assert "r1" in result["source_requests"]["accepted"]
+    assert result["source_requests"]["accepted"] == ["r1"]
 
 
 async def test_without_a_source_root_get_dump_reads_no_source_requests():
@@ -151,19 +176,10 @@ async def test_without_a_source_root_get_dump_reads_no_source_requests():
     assert [r.url.path for r in fake.requests] == [f"/api/v1/dumps/{DUMP_ID}"]
 
 
-async def test_snippets_off_is_reported_and_the_wait_goes_on(tmp_path, monkeypatch):
-    from dumptriage_mcp import server as server_mod
-
-    monkeypatch.setattr(server_mod, "POLL_SECONDS", 0.01)
+async def test_snippets_off_is_reported_and_the_wait_goes_on(tmp_path, fast_polls):
     dump = tmp_path / "crash.dmp"
     dump.write_bytes(b"MDMP")
-    statuses = iter(["processing", "delivered"])
-    fake = FakeApi({
-        ("POST", "/api/v1/dumps"): httpx.Response(201, json=dump_row("uploaded")),
-        ("GET", f"/api/v1/dumps/{DUMP_ID}"): lambda r: httpx.Response(200, json=dump_row(next(statuses))),
-        ("GET", f"/api/v1/dumps/{DUMP_ID}/source-requests"): httpx.Response(200, json=[request()]),
-        ("POST", f"/api/v1/dumps/{DUMP_ID}/source-excerpts"): httpx.Response(403, json={"detail": "source_snippets_off"}),
-    })
+    fake = FakeApi(_analysis([request()], refuse=(403, "source_snippets_off")))
     async with Client(fake.client()) as client:
         await client.call_tool("upload_dump", {"path": str(dump), "source_root": str(checkout(tmp_path))})
         result = structured(await client.call_tool("get_dump", {"dump_id": DUMP_ID, "wait_seconds": 5}))
@@ -178,16 +194,86 @@ async def test_answer_source_requests_tool_answers_once(tmp_path):
 
 
 async def test_the_cli_answers_until_the_analysis_is_done(tmp_path):
-    statuses = iter(["processing", "processing", "delivered"])
-    fake = FakeApi({
-        ("GET", f"/api/v1/dumps/{DUMP_ID}"): lambda r: httpx.Response(200, json=dump_row(next(statuses))),
-        **_requests_api([request()]),
-    })
+    from dumptriage_mcp.snippets import AnswerSummary, answer_until_done
+
+    fake = FakeApi(_analysis([request()]))
     api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
-    result = await cli.answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), wait_seconds=5, poll=0.01)
-    assert result["status"] == "delivered" and result["source_requests"]["accepted"] == ["r1", "r1"]
+    summary = AnswerSummary()
+    status = await answer_until_done(api, DUMP_ID, SourceTree(checkout(tmp_path)), summary, wait_seconds=5, poll=0.01)
+    assert status == "delivered" and summary.accepted == ["r1"]
 
 
 def test_the_cli_refuses_a_home_directory_before_calling_anything(capsys):
     assert cli.main(["answer", DUMP_ID, "--root", "~"]) == 2
     assert "project checkout" in capsys.readouterr().err
+
+
+# --- review round 1 (dumptriage-tools#92) ---------------------------------------------------------------------------
+
+
+def test_a_lone_carriage_return_ends_a_line_and_is_never_sent(tmp_path):
+    root = checkout(tmp_path)
+    (root / "cr.c").write_bytes(b"a\r\nb /* x\ry */\nc\n")
+    assert file_lines("a\r\nb /* x\ry */\nc\n") == ["a", "b /* x", "y */", "c"]
+    answer, _ = excerpt_for(SourceTree(root), request(path="/b/cr.c", line=2))
+    assert not any("\r" in line or "\n" in line for line in answer["lines"])
+
+
+def test_a_directory_above_home_or_a_hidden_one_is_not_a_checkout(tmp_path, monkeypatch):
+    home = tmp_path / "home" / "dev"
+    (home / ".config" / "app").mkdir(parents=True)
+    (home / "src" / "acme").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for root in (tmp_path / "home", home, home / ".." / "..", home / ".config" / "app"):
+        with pytest.raises(SourceRootError):
+            SourceTree(root)
+    assert SourceTree(home / "src" / "acme").root == (home / "src" / "acme").resolve()
+
+
+def test_an_unreadable_file_is_skipped_not_raised(tmp_path):
+    root = checkout(tmp_path)
+    target = root / "driver" / "src" / "waitlab.c"
+    target.chmod(0)
+    try:
+        if os.access(target, os.R_OK):
+            pytest.skip("running as root: chmod 0 does not stop reads")
+        assert excerpt_for(SourceTree(root), request())[1] == "unreadable"
+    finally:
+        target.chmod(0o644)
+
+
+async def test_the_budget_is_shared_so_no_answer_leaves_the_others_nothing(tmp_path):
+    root = checkout(tmp_path)
+    wide = "\n".join("y" * 900 for _ in range(100)) + "\n"
+    for n in range(9):
+        (root / f"f{n}.c").write_text(wide)
+    reqs = [request(path=f"/b/f{n}.c", line=50, ref_id=f"r{n}") for n in range(9)]
+    fake = FakeApi(_requests_api(reqs))
+    api = DumpTriageApi("dts_test", "https://api.example.test", httpx.MockTransport(fake.handler))
+    summary = await answer_open_requests(api, DUMP_ID, SourceTree(root))
+    sent = [e for req in fake.requests if req.method == "POST" for e in json.loads(req.content)["excerpts"]]
+    assert len(sent) == 9 and summary.accepted == [f"r{n}" for n in range(9)]
+    assert sum(len("\n".join(e["lines"]).encode()) for e in sent) <= MAX_EXCERPT_BYTES
+    assert all(e["start_line"] <= 50 < e["start_line"] + len(e["lines"]) for e in sent)
+    assert max(len(json.loads(req.content)["excerpts"]) for req in fake.requests if req.method == "POST") <= 8
+
+
+def test_a_client_path_over_the_apis_limit_is_left_out(tmp_path):
+    root = checkout(tmp_path)
+    deep = root
+    for _ in range(12):
+        deep = deep / ("d" * 100)
+    deep.mkdir(parents=True)
+    (deep / "deep.c").write_text(SRC)
+    answer, _ = excerpt_for(SourceTree(root), request(path="/b/deep.c"))
+    assert "client_path" not in answer and answer["lines"]
+
+
+def test_a_checkout_over_the_index_cap_answers_nothing(tmp_path, monkeypatch):
+    from dumptriage_mcp import snippets as snippets_mod
+
+    root = checkout(tmp_path)
+    for n in range(3):
+        (root / f"extra{n}.c").write_text(SRC)
+    monkeypatch.setattr(snippets_mod, "MAX_INDEX_FILES", 2)
+    assert excerpt_for(SourceTree(root), request())[1] == "checkout_too_large"

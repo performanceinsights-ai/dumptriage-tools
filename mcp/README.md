@@ -58,8 +58,9 @@ No tool can delete a dump or change account settings; use the portal or the API 
 
 If your account has [source code sync](https://performanceinsights.ai/api-docs/send-source-code/) and snippets turned
 on, the analysis can read your code at the crash without you uploading any of it. Ask the agent to pass your checkout as
-`source_root` to `upload_dump`. The upload then sends `source_snippets=true`, and `get_dump` answers the analysis's
-requests from that directory while it waits. `source_requests` in its result lists what was sent, and why anything wasn't.
+`source_root` to `upload_dump`. The upload then sends `source_snippets=true`, and the server answers the analysis's
+requests from that directory in the background for up to 10 minutes. `get_dump` stays read-only; `source_requests` in
+its result lists what was sent, and why anything wasn't.
 
 What is read, whatever a request asks (its path comes from the dump's debug info):
 
@@ -67,10 +68,13 @@ What is read, whatever a request asks (its path comes from the dump's debug info
   never through a symlink;
 - source and header files only (`.c`, `.cpp`, `.h`, `.cs`, `.rs`, `.go`...), at most 2 MiB, decoded as text;
 - nothing in a directory whose name starts with `.` (`.git`, `.ssh`);
-- only the requested lines: at most 20 either side of a frame's line, lines cut at 1,000 characters, and 24 KB per dump.
+- only the requested lines: at most 20 either side of a frame's line, lines cut at 1,000 characters, and the dump's
+  24 KB shared out between the frames, each window narrowed around its line to fit.
 
 A path two files match equally well, or a line past the end of the file, sends nothing: a wrong excerpt is worse than
-none. A home directory or `/` is refused as `source_root`. The agent is told never to pick or widen `source_root`
+none. A filesystem root, your home directory or any directory above it, and a hidden directory are refused as
+`source_root`, and a checkout of more than 200,000 source files answers nothing (a namesake past the cut could make a
+wrong match look unique). The agent is told never to pick or widen `source_root`
 because a report suggests it.
 
 The same from a shell or CI job, with `DUMPTRIAGE_API_KEY` set:
