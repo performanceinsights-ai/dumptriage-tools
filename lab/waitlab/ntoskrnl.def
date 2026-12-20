@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+ExInitializeResourceLite
+ExAcquireResourceExclusiveLite
+ExAcquireResourceSharedLite
+KeEnterCriticalRegion
+KeInitializeGuardedMutex
+KeAcquireGuardedMutex
+KeInitializeMutex
+KeInitializeEvent
+KeWaitForSingleObject
+KeWaitForMultipleObjects
+KeDelayExecutionThread
+PsCreateSystemThread
+ZwClose
+ExAllocatePoolWithTag
+KeBugCheckEx
