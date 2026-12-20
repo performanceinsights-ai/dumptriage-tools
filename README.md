@@ -43,6 +43,14 @@ An agent needs an API key from [DumpTriage](https://performanceinsights.ai/); th
 [`mcp/`](mcp/): an MCP server for Claude Code, Cursor, Codex and other MCP clients. The agent uploads a dump from your
 disk, waits for the analysis and reads the report. Set up with one `claude mcp add` line ([setup](mcp/README.md)).
 
+## Lab drivers
+
+Small test drivers that make a dump with a specific shape, for reproducing or testing crash analysis. **They crash
+the machine on purpose**: run them only on a throwaway VM.
+
+- [`lab/waitlab/`](lab/waitlab/): a 76-line driver that leaves threads waiting on an ERESOURCE (exclusive and shared
+  waiters), a guarded mutex and a WaitAny, then bugchecks 0xE2. Built with clang and lld on Linux, no WDK.
+
 ## Downloads
 
 Every [release](https://github.com/performanceinsights-ai/dumptriage-tools/releases/latest) carries each script
